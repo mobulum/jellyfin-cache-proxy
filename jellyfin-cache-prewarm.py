@@ -34,10 +34,17 @@ LOCK_FILE_PATH = "/var/lock/jellyfin-cache-prewarm.lock"
 DLNA_CONTROL_URL = f"{CACHE_BASE}/dlna/a69460b5-5dc7-4a6c-8a64-56a32efb9bad/contentdirectory/control"
 DLNA_SOAP_ACTION = '"urn:schemas-upnp-org:service:ContentDirectory:1#Browse"'
 
-FEISHIN_FIELDS = "Fields=Genres&Fields=DateCreated&Fields=MediaSources&Fields=ChildCount&Fields=ParentId&Fields=SortName"
+FEISHIN_FIELDS = "Fields=Genres&Fields=DateCreated&Fields=MediaSources&Fields=ChildCount&Fields=ParentId&Fields=SortName&Fields=PrimaryImageAspectRatio&Fields=MediaSourceCount"
+
+SYMFONIUM_PLAYLIST_FIELDS = (
+    "Genres,SortName,Path,Overview,RunTimeTicks,ParentId,People,ProviderIds,"
+    "OriginalTitle,Studios,ProductionLocations,MediaSources,DateCreated,"
+    "VoteCount,RemoteTrailers,ProductionYear,CommunityRating,OfficialRating,"
+    "UserDataPlayCount,UserDataLastPlayedDate"
+)
 
 
-def http_get(url, headers=None, timeout=180):
+def http_get(url, headers=None, timeout=420):
     req_headers = headers or {}
     req = urllib.request.Request(url, headers=req_headers)
     t0 = time.time()
@@ -177,8 +184,33 @@ def prewarm_rest():
                         )
                         c_fl, st_fl, t_fl, _ = http_get(folder_list_url, headers={"Authorization": AUTH_HEADER, "X-Warmup": "1"})
                         print(f"    [Playlists folder list: {st_fl}] HTTP {c_fl} in {t_fl:.2f}s")
+                        # 3. Jellyfin Web 12.3 /Items playlists listing
+                        web_playlists_url = (
+                            f"{CACHE_BASE}/Items?userId={uid}&startIndex=0&limit=100&recursive=true"
+                            f"&sortOrder=Ascending&parentId={view_id}"
+                            f"&fields=MediaSourceCount&fields=PrimaryImageAspectRatio"
+                            f"&sortBy=SortName&imageTypeLimit=1&enableImageTypes=Primary&enableImageTypes=Backdrop"
+                        )
+                        c_wp, st_wp, t_wp, _ = http_get(web_playlists_url, headers={"Authorization": AUTH_HEADER, "X-Warmup": "1"})
+                        print(f"    [Web /Items playlists list: {st_wp}] HTTP {c_wp} in {t_wp:.2f}s")
+                    elif v.get("CollectionType") == "music":
+                        music_view_id = v.get("Id")
+                        sym_music_pl_url = (
+                            f"{CACHE_BASE}/Users/{uid}/Items?Recursive=true&ParentId={music_view_id}"
+                            f"&Fields=Tags&UserId={uid}&IncludeItemTypes=Playlist"
+                        )
+                        c_sm, st_sm, t_sm, _ = http_get(sym_music_pl_url, headers={"Authorization": AUTH_HEADER, "X-Warmup": "1"})
+                        print(f"    [Symfonium music playlists list: {st_sm}] HTTP {c_sm} in {t_sm:.2f}s")
             except Exception as e:
                 print(f"    [WARN] Failed to prewarm playlists folder view: {e}", file=sys.stderr)
+
+        sym_root_url = f"{CACHE_BASE}/Users/{uid}/Items?UserId={uid}"
+        c_sr, st_sr, t_sr, _ = http_get(sym_root_url, headers={"Authorization": AUTH_HEADER, "X-Warmup": "1"})
+        print(f"    [Symfonium root items: {st_sr}] HTTP {c_sr} in {t_sr:.2f}s")
+
+        sym_all_pl_url = f"{CACHE_BASE}/Users/{uid}/Items?Fields=Tags&UserId={uid}&IncludeItemTypes=Playlist"
+        c_sa, st_sa, t_sa, _ = http_get(sym_all_pl_url, headers={"Authorization": AUTH_HEADER, "X-Warmup": "1"})
+        print(f"    [Symfonium all playlists list: {st_sa}] HTTP {c_sa} in {t_sa:.2f}s")
 
         for item in pl_items:
             pid = item.get("Id")
@@ -220,11 +252,19 @@ def prewarm_rest():
             # 4) Jellyfin Web client items endpoint (top 300 tracks)
             url_4 = (
                 f"{CACHE_BASE}/Users/{uid}/Items?ParentId={pid}&Limit=300"
-                f"&Fields=Chapters%2CTrickplay&ExcludeLocationTypes=Virtual"
+                f"&Fields=Chapters%2CMediaSources%2CTrickplay&ExcludeLocationTypes=Virtual"
                 f"&EnableTotalRecordCount=false&CollapseBoxSetItems=false"
             )
             c4, st4, t4, _ = http_get(url_4, headers={"Authorization": AUTH_HEADER, "X-Warmup": "1"})
             print(f"      [Web items (300): {st4}] HTTP {c4} in {t4:.2f}s")
+
+            # 5) Symfonium full playlist items endpoint (no Limit, rich Fields)
+            url_5 = (
+                f"{CACHE_BASE}/Users/{uid}/Items?ParentId={pid}&ExcludeLocationTypes=Virtual"
+                f"&Fields={SYMFONIUM_PLAYLIST_FIELDS}&UserId={uid}"
+            )
+            c5, st5, t5, _ = http_get(url_5, headers={"Authorization": AUTH_HEADER, "X-Warmup": "1"})
+            print(f"      [Symfonium items: {st5}] HTTP {c5} in {t5:.2f}s")
 
 
 def main():
