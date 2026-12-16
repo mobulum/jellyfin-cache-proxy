@@ -116,6 +116,31 @@ def format_duration(ticks):
     return f"{hh:02d}:{mm:02d}:{ss:02d}.{ms:03d}"
 
 
+KNOWN_AUDIO_EXTS = ("flac", "m4a", "mp3", "wav", "ogg", "opus", "wma", "aiff", "aif", "aac", "mp4")
+
+
+def normalize_container(raw_container, path=""):
+    if path:
+        _, ext = os.path.splitext(path)
+        ext = ext.lstrip(".").lower()
+        if ext in KNOWN_AUDIO_EXTS:
+            return "m4a" if ext == "mp4" else ext
+
+    raw = (raw_container or "").lower().strip().lstrip(".")
+    if "," in raw:
+        parts = [p.strip().lstrip(".") for p in raw.split(",") if p.strip()]
+        for pref in ("m4a", "flac", "mp3", "opus", "ogg", "wav", "aac", "wma", "aiff", "aif"):
+            if pref in parts:
+                return pref
+        if "mp4" in parts:
+            return "m4a"
+        if parts:
+            return parts[0]
+    if raw == "mp4":
+        return "m4a"
+    return raw or "flac"
+
+
 def protocol_info_for(container):
     ext = (container or "").lower().lstrip(".")
     if ext in PROTOCOL_INFO_MAP:
@@ -257,7 +282,7 @@ class DlnaProxyState:
         tid = (item.get("Id") or "").lower()
         ms_list = item.get("MediaSources") or []
         ms = ms_list[0] if ms_list else {}
-        container = (ms.get("Container") or item.get("Container") or "flac").lower()
+        container = normalize_container(ms.get("Container") or item.get("Container"), ms.get("Path") or "")
         size = ms.get("Size")
         etag = ms.get("ETag") or ""
         duration_ticks = ms.get("RunTimeTicks") or item.get("RunTimeTicks") or 0
@@ -312,29 +337,47 @@ class DlnaProxyState:
             "img_tag": img_tag,
         }
 
-    def _fetch_playlist_from_rest(self, pid):
+    def _fetch_playlist_from_rest(self, pid, allow_schedule=True):
         # Match Endpoint 1 key used by jellyfin-cache-prewarm.py so Nginx REST cache is a HIT
-        url = (
-            f"{CACHE_BASE}/playlists/{pid}/items"
-            f"?{FEISHIN_FIELDS}&IncludeItemTypes=Audio&UserId={self.user_id}"
-        )
-        req = urllib.request.Request(
-            url,
-            headers={
-                "Authorization": f'MediaBrowser Token="{API_TOKEN}"',
-                "Accept-Encoding": "identity",
-            },
-        )
+        query_path = f"/playlists/{pid}/items?{FEISHIN_FIELDS}&IncludeItemTypes=Audio&UserId={self.user_id}"
+        headers = {
+            "Authorization": f'MediaBrowser Token="{API_TOKEN}"',
+            "Accept-Encoding": "identity",
+        }
         t0 = time.time()
-        with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as resp:
+        with urllib.request.urlopen(urllib.request.Request(f"{CACHE_BASE}{query_path}", headers=headers), timeout=UPSTREAM_TIMEOUT) as resp:
             cache_st = resp.headers.get("X-Cache-Status", "-")
             raw = resp.read()
         data = json.loads(raw.decode("utf-8"))
         raw_items = data.get("Items", [])
-        if not raw_items:
+
+        # Jellyfin ignores IncludeItemTypes=Audio on playlists; skip video-only playlists so they fall back to :8095
+        audio_items = [it for it in raw_items if it.get("Type") == "Audio" or it.get("MediaType") == "Audio"]
+        if not audio_items:
             entry = PlaylistEntry(tracks=[], is_audio=False, fetched_at=time.time(), update_id="1")
         else:
-            compact = [self._compact_track(it) for it in raw_items]
+            missing_ms = sum(1 for it in audio_items if not it.get("MediaSources"))
+            if missing_ms > 0:
+                if len(audio_items) <= 500:
+                    try:
+                        with urllib.request.urlopen(urllib.request.Request(f"{ORIGIN_BASE}{query_path}", headers=headers), timeout=UPSTREAM_TIMEOUT) as oresp:
+                            orig_data = json.loads(oresp.read().decode("utf-8"))
+                        orig_audio = [it for it in orig_data.get("Items", []) if it.get("Type") == "Audio" or it.get("MediaType") == "Audio"]
+                        if orig_audio:
+                            audio_items = orig_audio
+                            cache_st = f"{cache_st}->ORIGIN"
+                            missing_ms = sum(1 for it in audio_items if not it.get("MediaSources"))
+                    except Exception as e:
+                        print(f"[WARN] Origin MediaSources fallback failed for {pid}: {e}", file=sys.stderr)
+                elif allow_schedule:
+                    with self.lock:
+                        if pid not in self.refreshing_playlists:
+                            self.refreshing_playlists.add(pid)
+                            timer = threading.Timer(30.0, self._bg_refresh_playlist, args=(pid,))
+                            timer.daemon = True
+                            timer.start()
+
+            compact = [self._compact_track(it) for it in audio_items]
             entry = PlaylistEntry(
                 tracks=compact,
                 is_audio=True,
@@ -343,6 +386,9 @@ class DlnaProxyState:
             )
             with self.lock:
                 for tr in compact:
+                    existing = self.tracks_by_id.get(tr["id"])
+                    if existing is not None and existing[0].get("size") is not None and tr.get("size") is None:
+                        continue
                     self.tracks_by_id[tr["id"]] = (tr, pid)
 
         with self.lock:
@@ -359,7 +405,7 @@ class DlnaProxyState:
         try:
             pl_lock = self.get_playlist_lock(pid)
             with pl_lock:
-                self._fetch_playlist_from_rest(pid)
+                self._fetch_playlist_from_rest(pid, allow_schedule=False)
         except Exception as e:
             print(f"[WARN] Background playlist refresh failed for {pid}: {e}", file=sys.stderr)
         finally:
