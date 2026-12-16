@@ -32,6 +32,7 @@ LOCK_FILE_PATH = "/var/lock/jellyfin-cache-prewarm.lock"
 
 # UPnP ContentDirectory Control Endpoint
 DLNA_CONTROL_URL = f"{CACHE_BASE}/dlna/a69460b5-5dc7-4a6c-8a64-56a32efb9bad/contentdirectory/control"
+DLNA_PROXY_ADMIN_URL = os.environ.get("JELLYFIN_DLNA_PROXY_URL", "http://127.0.0.1:8097")
 DLNA_SOAP_ACTION = '"urn:schemas-upnp-org:service:ContentDirectory:1#Browse"'
 
 FEISHIN_FIELDS = "Fields=Genres&Fields=DateCreated&Fields=MediaSources&Fields=ChildCount&Fields=ParentId&Fields=SortName&Fields=PrimaryImageAspectRatio&Fields=MediaSourceCount"
@@ -62,7 +63,7 @@ def http_get(url, headers=None, timeout=420):
         return 0, str(e), elapsed, b""
 
 
-def dlna_browse(object_id, starting_index=0, requested_count=500, user_agent="okhttp/4.9.1"):
+def dlna_browse(object_id, starting_index=0, requested_count=500, sort_criteria="", user_agent="okhttp/4.9.1"):
     soap_body = (
         f'<?xml version="1.0" encoding="utf-8" standalone="yes"?>'
         f'<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" '
@@ -74,7 +75,7 @@ def dlna_browse(object_id, starting_index=0, requested_count=500, user_agent="ok
         f'<Filter>*</Filter>'
         f'<StartingIndex>{starting_index}</StartingIndex>'
         f'<RequestedCount>{requested_count}</RequestedCount>'
-        f'<SortCriteria></SortCriteria>'
+        f'<SortCriteria>{sort_criteria}</SortCriteria>'
         f'</u:Browse>'
         f'</s:Body>'
         f'</s:Envelope>'
@@ -101,40 +102,73 @@ def dlna_browse(object_id, starting_index=0, requested_count=500, user_agent="ok
         return "ERROR", elapsed, None
 
 
-def prewarm_dlna():
-    print("=== [1/2] Starting DLNA Pre-warming (WiiM / UPnP Players) ===")
+def refresh_dlna_proxy_index():
+    try:
+        req = urllib.request.Request(f"{DLNA_PROXY_ADMIN_URL}/admin/refresh", data=b"", method="POST")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            print(f"  Triggered jellyfin-dlna-proxy index refresh (HTTP {resp.status}).")
+    except Exception as e:
+        print(f"  [INFO] Could not trigger jellyfin-dlna-proxy refresh: {e}")
 
-    # 1. Root container
-    st, el, _ = dlna_browse("0", 0, 500)
+
+def prewarm_dlna():
+    print("=== [2/2] Starting DLNA Pre-warming (WiiM / MusicCast / UPnP Players) ===")
+
+    # 0. Ask jellyfin-dlna-proxy to refresh its playlist index from the already-warm REST cache
+    refresh_dlna_proxy_index()
+
+    # 1. Root container (dynamically discover Music and Playlists IDs)
+    st, el, root_xml = dlna_browse("0", 0, 500)
     print(f"  [{st}] DLNA Root (0..500) in {el:.2f}s")
 
-    # 2. Playlists container (standard Jellyfin DLNA playlists folder ID)
-    playlists_container_id = "97c5e2d06e8ef4ccf29609bd379498d4"
-    st, el, xml_data = dlna_browse(playlists_container_id, 0, 100)
-    print(f"  [{st}] DLNA Playlists Folder in {el:.2f}s")
+    music_root_id = None
+    root_playlists_id = None
+    if root_xml:
+        root_containers = re.findall(
+            r'&lt;container.*?id="([a-f0-9_]+)".*?&lt;dc:title&gt;(.*?)&lt;/dc:title&gt;',
+            root_xml,
+        )
+        for cid, cname in root_containers:
+            cname_dec = html.unescape(cname).strip()
+            if cname_dec == "Music":
+                music_root_id = cid
+            elif cname_dec == "Playlists":
+                root_playlists_id = cid
 
-    if xml_data:
+    # 2. Warm top-level Music & Playlists containers (both unsorted for WiiM and sorted for MusicCast)
+    sort_variants = ("", "+upnp:originalTrackNumber,+dc:title")
+    containers_to_warm = []
+    if music_root_id:
+        containers_to_warm.append(("DLNA Music Root", music_root_id))
+        containers_to_warm.append(("DLNA Music->Playlists", f"playlists_{music_root_id}"))
+        containers_to_warm.append(("DLNA Music->Latest", f"latest_{music_root_id}"))
+    if root_playlists_id:
+        containers_to_warm.append(("DLNA Root Playlists Folder", root_playlists_id))
+
+    playlist_xml = None
+    for label, cid in containers_to_warm:
+        for sort_crit in sort_variants:
+            st_c, el_c, xml_c = dlna_browse(cid, 0, 500, sort_criteria=sort_crit)
+            tag = "sorted" if sort_crit else "unsorted"
+            print(f"  [{st_c}] {label} ({tag}) in {el_c:.2f}s")
+            if "Playlists" in label and not sort_crit and xml_c:
+                playlist_xml = xml_c
+
+    # 3. Warm individual playlists (handled in <5ms by jellyfin-dlna-proxy for audio playlists)
+    if playlist_xml:
         playlist_matches = re.findall(
             r'&lt;container.*?id="([a-f0-9]{32})".*?&lt;dc:title&gt;(.*?)&lt;/dc:title&gt;',
-            xml_data,
+            playlist_xml,
         )
         print(f"  Found {len(playlist_matches)} DLNA playlists.")
         for pid, title in playlist_matches:
             title = html.unescape(title)
-            # For massive playlists, pre-warm multiple chunk sizes (e.g. 10, 100, 500)
-            # which match standard pagination patterns of UPnP control points
-            for cnt in (10, 100, 500):
-                st_pl, el_pl, _ = dlna_browse(pid, 0, cnt)
-                print(f"  [{st_pl}] DLNA Playlist: '{title}' (0..{cnt}) in {el_pl:.2f}s")
-
-    # 3. Music root folder
-    music_root_id = "f137a2dd21bbc1b99aa5c0f6bf02a805"
-    st, el, _ = dlna_browse(music_root_id, 0, 500)
-    print(f"  [{st}] DLNA Music Root in {el:.2f}s")
+            st_pl, el_pl, _ = dlna_browse(pid, 0, 8, sort_criteria="+upnp:originalTrackNumber,+dc:title")
+            print(f"  [{st_pl}] DLNA Playlist: '{title}' (0..8) in {el_pl:.2f}s")
 
 
 def prewarm_rest():
-    print("=== [2/2] Starting REST API Pre-warming (Feishin / Finamp / Web) ===")
+    print("=== [1/2] Starting REST API Pre-warming (Feishin / Finamp / Web) ===")
 
     users_url = f"{ORIGIN_BASE}/Users"
     code, _, el, data = http_get(users_url, headers={"Authorization": AUTH_HEADER}, timeout=30)
@@ -277,8 +311,8 @@ def main():
 
     t_start = time.time()
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Starting integrated Jellyfin Cache Pre-warming...")
-    prewarm_dlna()
     prewarm_rest()
+    prewarm_dlna()
     total_time = time.time() - t_start
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Finished cache pre-warming in {total_time:.2f}s.")
 

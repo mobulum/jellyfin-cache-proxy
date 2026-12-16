@@ -20,10 +20,14 @@ When requesting large playlists (e.g. 4,000–6,000 songs) in Jellyfin, the serv
   - **UPnP / DLNA Streamers**: Network timeouts (`HTTP 504`), socket disconnections, or empty playlist views.
 - **With Cache**: Cached responses are served in **under 10ms**, eliminating server load completely.
 
-### 2. The DLNA / UPnP SOAP Caching Challenge
-DLNA `ContentDirectory` browse requests use HTTP **`POST`** with XML/SOAP envelopes (`SOAPACTION: "urn:schemas-upnp-org:service:ContentDirectory:1#Browse"`).
-- By default, HTTP caches (including standard Nginx setups) only cache `GET` and `HEAD` requests.
-- Nginx here is uniquely configured to cache `POST` requests keyed by `SOAP|$uri|$http_soapaction|$request_body`.
+### 2. The DLNA / UPnP SOAP Slicing & Caching Challenge
+DLNA `ContentDirectory` browse requests use HTTP **`POST`** with XML/SOAP envelopes (`SOAPACTION: "urn:schemas-upnp-org:service:ContentDirectory:1#Browse"`), and every player uses a slightly different XML dialect and pagination scheme:
+- **Raw HTTP caches miss across dialects**: Yamaha MusicCast sends `<m:Browse>` with `RequestedCount=8` and `SortCriteria=+upnp:originalTrackNumber,+dc:title` (and `RequestedCount=1` per track when pressing Play), while WiiM/prewarmers send `<u:Browse>` with unsorted criteria or `RequestedCount=100/500`.
+- **Per-page SQLite recomputation**: Calling Jellyfin's built-in DLNA plugin (`:8095`) on a cache miss for even `RequestedCount=1` on a 6,700-track playlist takes 35–122 seconds, causing player timeouts and CPU spikes.
+- **Solution**: Nginx routes DLNA `ContentDirectory` control requests (`:8096/dlna/.+/contentdirectory/control`) to **`jellyfin-dlna-proxy.py`** on `127.0.0.1:8097`:
+  1. **Dynamic Playlist Slicing (`SLICE-HIT` in < 5ms)**: Indexes all audio playlists in RAM directly from Nginx's cached REST endpoint (`/playlists/{id}/items?...`) and builds exact DIDL-Lite SOAP responses for any `StartingIndex`, `RequestedCount`, or `SortCriteria`.
+  2. **Instant Track Metadata (`META-HIT` in < 3ms)**: Answers `BrowseMetadata` queries directly from the indexed track map.
+  3. **Normalized SOAP Cache & Container Slicing (`CONTAINER-SLICE`, `HIT`, `STALE`)**: Normalizes non-playlist `Browse` keys by `(uri, ObjectID, BrowseFlag, StartingIndex, RequestedCount, SortCriteria)` regardless of XML prefixes or attribute order, and slices sub-pages from full-container upstream snapshots.
 
 ### 3. Loopback & Host IP Poisoning in DLNA
 In Jellyfin, DLNA DIDL-Lite metadata dynamically includes track `<res>` and `<upnp:albumArtURI>` URLs using the incoming HTTP `Host` header.
@@ -56,12 +60,14 @@ When caching proxies forward client `Accept-Encoding: br, gzip` to backends like
 
 ```
 .
-├── nginx-jellyfin-cache.conf       # Nginx site configuration (REST & SOAP cache)
-├── jellyfin-cache-prewarm.py       # Python script for DLNA, REST & Web UI pre-warming
+├── nginx-jellyfin-cache.conf       # Nginx site configuration (REST cache + DLNA proxy routing)
+├── jellyfin-dlna-proxy.py          # Smart DLNA/UPnP slicing & normalized SOAP proxy (:8097)
+├── jellyfin-cache-prewarm.py       # Python script for REST, Web UI & DLNA pre-warming
 ├── jellyfin-proxy-ssdp.py          # Standalone SSDP advertiser for port 8096 proxy
 ├── tools/
 │   └── fix-m3u-case.py             # Fixes playlist path casing against jellyfin.db
 └── systemd/
+    ├── jellyfin-dlna-proxy.service      # Systemd service for smart DLNA proxy (:8097)
     ├── jellyfin-cache-prewarm.service   # Systemd oneshot warmup service
     ├── jellyfin-cache-prewarm.timer     # Systemd timer (runs every 4 hours)
     └── jellyfin-proxy-ssdp.service      # Systemd service for SSDP advertiser
@@ -82,6 +88,7 @@ flowchart LR
     subgraph Server["Jellyfin Host"]
         SSDP["SSDP Advertiser (:1900 UDP)"]
         Nginx["Nginx Cache Proxy (:80 / :8096)"]
+        DlnaProxy["Smart DLNA Proxy (:8097)"]
         Cache[("/var/cache/nginx/jellyfin")]
         Jellyfin["Jellyfin Backend (:8095)"]
     end
@@ -91,10 +98,14 @@ flowchart LR
     Web -->|UI / WebSockets| Nginx
     SSDP -.->|Advertises :8096| WiiM
     Nginx <--> Cache
-    Nginx -->|Proxy Pass| Jellyfin
+    Nginx -->|ContentDirectory SOAP| DlnaProxy
+    DlnaProxy -.->|REST Index Fetch| Nginx
+    DlnaProxy -->|Fallback / Non-Audio SOAP| Jellyfin
+    Nginx -->|REST / Stream Proxy Pass| Jellyfin
 ```
 
 - **Frontend Nginx**: Listens on `:80` and `:8096`.
+- **Smart DLNA Proxy (`jellyfin-dlna-proxy.service`)**: Listens on `127.0.0.1:8097`. Exposes `/health` (GET) and `/admin/refresh` (POST).
 - **Jellyfin Origin**: Rebound to `:8095` (localhost only).
 - **Endpoints Cached**:
   - `/playlists/{id}/items` (Feishin)
@@ -146,7 +157,24 @@ sudo systemctl restart jellyfin
    sudo nginx -t && sudo systemctl reload nginx
    ```
 
-### Step 3: Install & Configure the Pre-warm Script
+### Step 3: Install & Start the Smart DLNA Proxy (`:8097`)
+1. Copy the proxy script and systemd unit:
+   ```bash
+   sudo cp jellyfin-dlna-proxy.py /usr/local/bin/jellyfin-dlna-proxy.py
+   sudo chmod +x /usr/local/bin/jellyfin-dlna-proxy.py
+   sudo cp systemd/jellyfin-dlna-proxy.service /etc/systemd/system/
+   ```
+2. Reload systemd, enable, and start:
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now jellyfin-dlna-proxy.service
+   ```
+3. Verify indexed playlists & health:
+   ```bash
+   curl -s http://127.0.0.1:8097/health
+   ```
+
+### Step 4: Install & Configure the Pre-warm Script
 The pre-warm script iterates over:
 1. **DLNA Root** (`ObjectID: 0`) and **Playlists folder**.
 2. **DLNA pagination chunks** (`RequestedCount: 10, 100, 500`) to guarantee that mobile UPnP apps (like WiiM Home) immediately hit the cache when opening playlists.
@@ -172,7 +200,7 @@ The pre-warm script iterates over:
    sudo /usr/local/bin/jellyfin-cache-prewarm.py
    ```
 
-### Step 4: Setup Systemd Timer (Automated Warmup)
+### Step 5: Setup Systemd Timer (Automated Warmup)
 To keep the cache continuously fresh without manual intervention:
 
 1. Copy systemd units:
@@ -190,7 +218,7 @@ To keep the cache continuously fresh without manual intervention:
    systemctl list-timers | grep jellyfin
    ```
 
-### Step 5: (Optional) Fixing Playlist Case-Sensitivity Mismatches
+### Step 6: (Optional) Fixing Playlist Case-Sensitivity Mismatches
 If songs are missing from your M3U playlists in Jellyfin due to exFAT/Samba case differences:
 ```bash
 # Fix a single playlist:
