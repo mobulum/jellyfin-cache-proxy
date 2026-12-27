@@ -1,0 +1,131 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m py_compile jellyfin-dlna-proxy.py jellyfin-cache-prewarm.py jellyfin-proxy-ssdp.py tests/test_proxy.py
+      - run: python3 -m unittest discover -s tests -v
+      - run: sh -n docker/entrypoint.sh
+      - run: docker compose --env-file .env.example config -q
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: jellyfin-cache-proxy:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test nginx config rendering
+        run: |
+          docker run --rm \
+            -e JELLYFIN_ORIGIN_URL=http://127.0.0.1:8095 \
+            -e DLNA_PROXY_URL=http://127.0.0.1:8097 \
+            -e JELLYFIN_PUBLIC_BASE=http://192.168.1.50:8096 \
+            jellyfin-cache-proxy:ci \
+            sh -c '
+              export CACHE_MAX_SIZE=2g CACHE_INACTIVE=24h CACHE_VALID_TTL=12h
+              export NGINX_HTTP_PORT=80 NGINX_PROXY_PORT=8096 NGINX_LISTEN_IPV6_HTTP="" NGINX_LISTEN_IPV6_PROXY=""
+              export JELLYFIN_PUBLIC_HOST="192.168.1.50:8096"
+              envsubst '\''${CACHE_MAX_SIZE} ${CACHE_INACTIVE} ${CACHE_VALID_TTL} ${NGINX_HTTP_PORT} ${NGINX_PROXY_PORT} ${NGINX_LISTEN_IPV6_HTTP} ${NGINX_LISTEN_IPV6_PROXY} ${JELLYFIN_ORIGIN_URL} ${DLNA_PROXY_URL} ${JELLYFIN_PUBLIC_HOST}'\'' \
+                < /app/docker/nginx-jellyfin-cache.conf.template \
+                > /etc/nginx/conf.d/default.conf
+              nginx -t
+            '
+
+      - name: Smoke test dlna-proxy endpoints
+        run: |
+          docker run -d --name dlna-smoke \
+            -e DLNA_PROXY_HOST=0.0.0.0 \
+            -e DLNA_PROXY_PORT=8097 \
+            -e JELLYFIN_PUBLIC_BASE=http://192.168.1.50:8096 \
+            -e JELLYFIN_DLNA_SERVER_ID=0123456789abcdef0123456789abcdef \
+            jellyfin-cache-proxy:ci dlna-proxy
+          trap 'docker rm -f dlna-smoke >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 15); do
+            if docker exec dlna-smoke wget -qO- http://127.0.0.1:8097/health | grep -q '"status": "ok"'; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec dlna-smoke wget -qO- http://127.0.0.1:8097/health | grep -q '"status": "ok"'
+          docker exec dlna-smoke wget -qO- http://127.0.0.1:8097/jellyfin-proxy/description.xml | grep -q 'MediaServer:1'
+
+  publish-docker:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  github-release:
+    needs: publish-docker
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ## Docker Image (GHCR)
+
+            Multi-arch image (`linux/amd64`, `linux/arm64`) powering all 4 services (`dlna-proxy`, `nginx`, `prewarm`, `ssdp`):
+
+            - `ghcr.io/mobulum/jellyfin-cache-proxy:${{ github.ref_name }}`
+            - `ghcr.io/mobulum/jellyfin-cache-proxy:latest`
+
+            ### Quick Start
+
+            Download `docker-compose.yml` and `.env.example` attached below, copy `.env.example` to `.env`, configure `JELLYFIN_ORIGIN_URL`, `JELLYFIN_PUBLIC_BASE`, and `JELLYFIN_API_TOKEN`, and run:
+
+            ```bash
+            docker compose pull && docker compose up -d
+            ```
+          files: |
+            docker-compose.yml
+            .env.example

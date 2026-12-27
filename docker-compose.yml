@@ -1,0 +1,95 @@
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  dlna-proxy:
+    image: ghcr.io/mobulum/jellyfin-cache-proxy:latest
+    # Uncomment to build locally instead of pulling from GHCR:
+    # build: .
+    container_name: jellyfin-dlna-proxy
+    command: ["dlna-proxy"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DLNA_PROXY_HOST: "0.0.0.0"
+      DLNA_PROXY_PORT: "8097"
+      JELLYFIN_CACHE_URL: "http://nginx:8096"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8097/health | grep -q '\"status\"' || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    logging: *default-logging
+
+  nginx:
+    image: ghcr.io/mobulum/jellyfin-cache-proxy:latest
+    # build: .
+    container_name: jellyfin-cache-nginx
+    command: ["nginx"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DLNA_PROXY_URL: "http://dlna-proxy:8097"
+    ports:
+      - "${PROXY_HTTP_PORT:-80}:80"
+      - "${PROXY_PORT:-8096}:8096"
+    volumes:
+      - nginx_cache:/var/cache/nginx/jellyfin
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      dlna-proxy:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8096/healthz | grep -q ok || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *default-logging
+
+  prewarm:
+    image: ghcr.io/mobulum/jellyfin-cache-proxy:latest
+    # build: .
+    container_name: jellyfin-cache-prewarm
+    command: ["prewarm"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      JELLYFIN_CACHE_URL: "http://nginx:8096"
+      JELLYFIN_DLNA_PROXY_URL: "http://dlna-proxy:8097"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      nginx:
+        condition: service_healthy
+      dlna-proxy:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    logging: *default-logging
+
+  ssdp:
+    image: ghcr.io/mobulum/jellyfin-cache-proxy:latest
+    # build: .
+    container_name: jellyfin-proxy-ssdp
+    command: ["ssdp"]
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    healthcheck:
+      disable: true
+    logging: *default-logging
+
+volumes:
+  nginx_cache:

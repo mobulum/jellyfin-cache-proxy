@@ -17,11 +17,13 @@ incompatible UPnP SOAP dialects (e.g. Yamaha MusicCast vs WiiM vs Jellyfin):
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import dataclass
+from urllib.parse import urlparse
 from xml.sax.saxutils import escape, quoteattr
 import xml.etree.ElementTree as ET
 import urllib.request
 import urllib.error
 import threading
+import uuid
 import json
 import time
 import sys
@@ -33,14 +35,33 @@ LISTEN_HOST = os.environ.get("DLNA_PROXY_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("DLNA_PROXY_PORT", "8097"))
 CACHE_BASE = os.environ.get("JELLYFIN_CACHE_URL", "http://127.0.0.1:8096").rstrip("/")
 ORIGIN_BASE = os.environ.get("JELLYFIN_ORIGIN_URL", "http://127.0.0.1:8095").rstrip("/")
-PUBLIC_BASE = os.environ.get("JELLYFIN_PUBLIC_BASE", "http://192.168.2.251:8096").rstrip("/")
-API_TOKEN = os.environ.get("JELLYFIN_API_TOKEN", "a886de1ed45e483c86baf352686091be")
+PUBLIC_BASE = os.environ.get("JELLYFIN_PUBLIC_BASE", "http://127.0.0.1:8096").rstrip("/")
+API_TOKEN = os.environ.get("JELLYFIN_API_TOKEN", "")
 DLNA_CONFIG_PATH = os.environ.get(
     "JELLYFIN_DLNA_CONFIG",
     "/var/lib/jellyfin/plugins/configurations/Jellyfin.Plugin.Dlna.xml",
 )
-FALLBACK_USER_ID = os.environ.get("JELLYFIN_DLNA_USER_ID", "f55425f5082d43ca9c7ebdd37467f76f")
-DEVICE_PROFILE_ID = os.environ.get("JELLYFIN_DLNA_PROFILE_ID", "ed35ce66e68a5d6b5134dc880761abed")
+FALLBACK_USER_ID = os.environ.get("JELLYFIN_DLNA_USER_ID", "").strip()
+DEVICE_PROFILE_ID = os.environ.get("JELLYFIN_DLNA_PROFILE_ID", "").strip()
+DLNA_SERVER_ID = os.environ.get("JELLYFIN_DLNA_SERVER_ID", "").strip()
+SSDP_FRIENDLY_NAME = os.environ.get("SSDP_FRIENDLY_NAME", "Jellyfin Cache Proxy")
+DESCRIPTION_XML_PATH = os.environ.get("DESCRIPTION_XML_PATH", "/etc/jellyfin-proxy/description.xml")
+
+
+def default_device_uuid(public_base=None):
+    base = (public_base or PUBLIC_BASE).rstrip("/")
+    location_url = f"{base}/jellyfin-proxy/description.xml"
+    return f"uuid:{uuid.uuid5(uuid.NAMESPACE_URL, f'jellyfin-cache-proxy:{location_url}')}"
+
+
+def _normalize_device_uuid(raw_uuid):
+    cleaned = (raw_uuid or "").strip()
+    if not cleaned:
+        return default_device_uuid(PUBLIC_BASE)
+    return cleaned if cleaned.startswith("uuid:") else f"uuid:{cleaned}"
+
+
+SSDP_DEVICE_UUID = _normalize_device_uuid(os.environ.get("SSDP_DEVICE_UUID", ""))
 
 FEISHIN_FIELDS = (
     "Fields=Genres&Fields=DateCreated&Fields=MediaSources&Fields=ChildCount"
@@ -77,6 +98,8 @@ PROTOCOL_INFO_MAP = {
 
 
 def detect_default_user_id():
+    if FALLBACK_USER_ID:
+        return FALLBACK_USER_ID.replace("-", "").lower()
     try:
         if os.path.exists(DLNA_CONFIG_PATH):
             tree = ET.parse(DLNA_CONFIG_PATH)
@@ -88,7 +111,7 @@ def detect_default_user_id():
                         return uid
     except Exception as e:
         print(f"[WARN] Could not parse {DLNA_CONFIG_PATH}: {e}", file=sys.stderr)
-    return FALLBACK_USER_ID.replace("-", "").lower()
+    return ""
 
 
 def local_name(tag):
@@ -149,12 +172,28 @@ def protocol_info_for(container):
     return f"http-get:*:audio/{mime}:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01D00000000000000000000000000000"
 
 
-def rewrite_public_urls(xml_bytes):
+def rewrite_public_urls(xml_bytes, public_base=None, origin_base=None):
+    pub = (public_base or PUBLIC_BASE).rstrip("/")
+    orig = (origin_base or ORIGIN_BASE).rstrip("/")
     text = xml_bytes.decode("utf-8", errors="replace")
-    text = text.replace("http://127.0.0.1:8095/", f"{PUBLIC_BASE}/")
-    text = text.replace("http://127.0.0.1/", f"{PUBLIC_BASE}/")
-    # Rewrite bare http://192.168.2.251/ (without port) to PUBLIC_BASE/
-    text = re.sub(r"http://192\.168\.2\.251/", f"{PUBLIC_BASE}/", text)
+    text = text.replace(f"{orig}/", f"{pub}/")
+    text = text.replace("http://127.0.0.1:8095/", f"{pub}/")
+    text = text.replace("http://127.0.0.1/", f"{pub}/")
+
+    pub_parsed = urlparse(pub)
+    if pub_parsed.hostname:
+        text = re.sub(rf"http://{re.escape(pub_parsed.hostname)}/", f"{pub}/", text)
+
+    orig_parsed = urlparse(orig)
+    if orig_parsed.hostname:
+        if orig_parsed.port:
+            text = re.sub(
+                rf"http://{re.escape(orig_parsed.hostname)}:{orig_parsed.port}/",
+                f"{pub}/",
+                text,
+            )
+        text = re.sub(rf"http://{re.escape(orig_parsed.hostname)}/", f"{pub}/", text)
+
     return text.encode("utf-8")
 
 
@@ -184,6 +223,7 @@ class ContainerEntry:
 class DlnaProxyState:
     def __init__(self):
         self.user_id = detect_default_user_id()
+        self.server_id = format_uuid(DLNA_SERVER_ID) if DLNA_SERVER_ID else ""
         self.lock = threading.RLock()
 
         self.playlist_ids = set()
@@ -230,13 +270,66 @@ class DlnaProxyState:
                 self.soap_locks[key] = threading.Lock()
             return self.soap_locks[key]
 
+    def ensure_user_id(self):
+        with self.lock:
+            if self.user_id:
+                return self.user_id
+        if not API_TOKEN:
+            print("[WARN] JELLYFIN_API_TOKEN is not set; cannot auto-detect Jellyfin user_id.", file=sys.stderr)
+            return ""
+        url = f"{ORIGIN_BASE}/Users"
+        req = urllib.request.Request(url, headers={"Authorization": f'MediaBrowser Token="{API_TOKEN}"'})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                users = json.loads(resp.read().decode("utf-8"))
+            if isinstance(users, list) and users:
+                selected = next(
+                    (u for u in users if (u.get("Policy") or {}).get("IsAdministrator")),
+                    users[0],
+                )
+                uid = (selected.get("Id") or "").replace("-", "").lower()
+                if len(uid) == 32:
+                    with self.lock:
+                        self.user_id = uid
+                    print(f"[INFO] Auto-detected Jellyfin user_id={uid} ({selected.get('Name', '')})")
+                    return uid
+        except Exception as e:
+            print(f"[WARN] Failed to auto-detect Jellyfin user_id: {e}", file=sys.stderr)
+        return ""
+
+    def ensure_server_id(self):
+        with self.lock:
+            if self.server_id:
+                return self.server_id
+        url = f"{ORIGIN_BASE}/System/Info/Public"
+        req = urllib.request.Request(url)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                info = json.loads(resp.read().decode("utf-8"))
+            raw_id = (info.get("Id") or "").strip()
+            if raw_id:
+                sid = format_uuid(raw_id)
+                with self.lock:
+                    self.server_id = sid
+                print(f"[INFO] Auto-detected Jellyfin server_id={sid}")
+                return sid
+        except Exception as e:
+            print(f"[WARN] Failed to auto-detect Jellyfin server_id: {e}", file=sys.stderr)
+        return ""
+
     def refresh_playlist_ids(self, force=False):
         now = time.time()
         with self.lock:
             if not force and self.playlist_ids and (now - self.playlist_ids_fetched_at < PLAYLIST_LIST_TTL):
                 return self.playlist_ids
 
-        url = f"{ORIGIN_BASE}/Items?IncludeItemTypes=Playlist&Recursive=true&UserId={self.user_id}&Fields=ChildCount"
+        uid = self.ensure_user_id()
+        if not uid:
+            print("[WARN] Cannot refresh playlist IDs without user_id.", file=sys.stderr)
+            with self.lock:
+                return self.playlist_ids
+
+        url = f"{ORIGIN_BASE}/Items?IncludeItemTypes=Playlist&Recursive=true&UserId={uid}&Fields=ChildCount"
         req = urllib.request.Request(url, headers={"Authorization": f'MediaBrowser Token="{API_TOKEN}"'})
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
@@ -443,8 +536,25 @@ class DlnaProxyState:
         with self.lock:
             return self.tracks_by_id.get((item_id or "").lower())
 
+    def wait_for_cache_base(self, max_attempts=15, delay=2.0):
+        probe_url = f"{CACHE_BASE}/healthz"
+        for attempt in range(max_attempts):
+            try:
+                with urllib.request.urlopen(probe_url, timeout=5):
+                    return True
+            except urllib.error.HTTPError:
+                # Any HTTP response means Nginx is accepting connections
+                return True
+            except Exception as e:
+                if attempt == 0:
+                    print(f"[INFO] Waiting for cache proxy at {CACHE_BASE} ({e})...")
+                time.sleep(delay)
+        print(f"[WARN] Cache proxy at {CACHE_BASE} did not respond after {max_attempts * delay:.0f}s.", file=sys.stderr)
+        return False
+
     def preload_all_audio_playlists(self):
         # Retry briefly on boot until Jellyfin & Nginx are ready
+        self.ensure_server_id()
         ids = set()
         for attempt in range(10):
             ids = self.refresh_playlist_ids(force=True)
@@ -454,6 +564,8 @@ class DlnaProxyState:
         if not ids:
             print("[WARN] Startup preload: no playlists discovered.", file=sys.stderr)
             return
+
+        self.wait_for_cache_base()
 
         # Sort smaller playlists first or fetch sequentially to avoid overloading Origin
         for pid in sorted(ids):
@@ -469,6 +581,8 @@ class DlnaProxyState:
             return {
                 "status": "ok",
                 "user_id": self.user_id,
+                "server_id": self.server_id,
+                "public_base": PUBLIC_BASE,
                 "playlists_known": len(self.playlist_ids),
                 "playlists_loaded": len(self.playlist_cache),
                 "audio_playlists_loaded": loaded_audio,
@@ -523,12 +637,18 @@ def build_item_xml(track, parent_id):
         res_attrs.append(f'bitrate="{track["bitrate"]}"')
     res_attrs.append(f"protocolInfo={quoteattr(protocol_info_for(ext))}")
 
-    stream_url = (
-        f"{PUBLIC_BASE}/dlna/audio/{track['uuid']}/stream.{ext}"
-        f"?DeviceProfileId={DEVICE_PROFILE_ID}&DeviceId=test&MediaSourceId={tid}&Static=true"
-        + (f"&Tag={track['etag']}" if track["etag"] else "")
-        + "&dlnaheaders=true"
-    )
+    query_params = []
+    if DEVICE_PROFILE_ID:
+        query_params.append(f"DeviceProfileId={DEVICE_PROFILE_ID}")
+    query_params.extend([
+        "DeviceId=test",
+        f"MediaSourceId={tid}",
+        "Static=true",
+    ])
+    if track["etag"]:
+        query_params.append(f"Tag={track['etag']}")
+    query_params.append("dlnaheaders=true")
+    stream_url = f"{PUBLIC_BASE}/dlna/audio/{track['uuid']}/stream.{ext}?{'&'.join(query_params)}"
     parts.append(f"<res {' '.join(res_attrs)}>{escape(stream_url)}</res>")
 
     if track["img_item_id"] and track["img_tag"]:
@@ -680,6 +800,48 @@ def slice_container_entry(entry, start_idx, req_count):
     return wrap_browse_response(didl, len(sliced), entry.total, entry.update_id)
 
 
+def build_description_xml(server_id, device_uuid=None, friendly_name=None, public_base=None):
+    sid = format_uuid(server_id) if server_id else "00000000-0000-0000-0000-000000000000"
+    udn = _normalize_device_uuid(device_uuid) if device_uuid is not None else SSDP_DEVICE_UUID
+    name = friendly_name or SSDP_FRIENDLY_NAME
+    pub = (public_base or PUBLIC_BASE).rstrip("/")
+    xml = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<root xmlns="urn:schemas-upnp-org:device-1-0" xmlns:dlna="urn:schemas-dlna-org:device-1-0">'
+        "<specVersion><major>1</major><minor>0</minor></specVersion>"
+        "<device>"
+        "<deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType>"
+        "<dlna:X_DLNADOC>DMS-1.50</dlna:X_DLNADOC>"
+        f"<friendlyName>{escape(name)}</friendlyName>"
+        "<manufacturer>Jellyfin</manufacturer>"
+        "<manufacturerURL>https://jellyfin.org</manufacturerURL>"
+        "<modelDescription>Jellyfin Cache Proxy UPnP Media Server</modelDescription>"
+        "<modelName>Jellyfin Cache Proxy</modelName>"
+        "<modelNumber>1.0</modelNumber>"
+        f"<UDN>{escape(udn)}</UDN>"
+        f"<presentationURL>{escape(pub)}/</presentationURL>"
+        "<serviceList>"
+        "<service>"
+        "<serviceType>urn:schemas-upnp-org:service:ContentDirectory:1</serviceType>"
+        "<serviceId>urn:upnp-org:serviceId:ContentDirectory</serviceId>"
+        f"<SCPDURL>/dlna/{escape(sid)}/contentdirectory/contentdirectory.xml</SCPDURL>"
+        f"<controlURL>/dlna/{escape(sid)}/contentdirectory/control</controlURL>"
+        f"<eventSubURL>/dlna/{escape(sid)}/contentdirectory/events</eventSubURL>"
+        "</service>"
+        "<service>"
+        "<serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType>"
+        "<serviceId>urn:upnp-org:serviceId:ConnectionManager</serviceId>"
+        f"<SCPDURL>/dlna/{escape(sid)}/connectionmanager/connectionmanager.xml</SCPDURL>"
+        f"<controlURL>/dlna/{escape(sid)}/connectionmanager/control</controlURL>"
+        f"<eventSubURL>/dlna/{escape(sid)}/connectionmanager/events</eventSubURL>"
+        "</service>"
+        "</serviceList>"
+        "</device>"
+        "</root>"
+    )
+    return xml.encode("utf-8")
+
+
 def forward_to_origin(uri, headers_dict, body_bytes, method="POST"):
     target_url = f"{ORIGIN_BASE}{uri}"
     fwd_headers = {}
@@ -689,7 +851,7 @@ def forward_to_origin(uri, headers_dict, body_bytes, method="POST"):
             continue
         fwd_headers[k] = v
 
-    # Enforce reachable LAN IP:PORT Host header so Jellyfin embeds 192.168.2.251:8096 in URLs
+    # Enforce reachable LAN IP:PORT Host header so Jellyfin embeds PUBLIC_BASE in URLs
     host_val = PUBLIC_BASE.replace("http://", "").replace("https://", "")
     fwd_headers["Host"] = host_val
     fwd_headers["Accept-Encoding"] = "identity"
@@ -733,6 +895,21 @@ class DlnaProxyHandler(BaseHTTPRequestHandler):
         if self.path == "/health":
             payload = json.dumps(STATE.build_summary(), indent=2).encode("utf-8")
             self._send_bytes(200, payload, content_type="application/json", cache_status="BYPASS")
+            return
+        if self.path == "/jellyfin-proxy/description.xml":
+            if DESCRIPTION_XML_PATH and os.path.isfile(DESCRIPTION_XML_PATH):
+                with open(DESCRIPTION_XML_PATH, "rb") as f:
+                    payload = f.read()
+            else:
+                sid = STATE.ensure_server_id()
+                payload = build_description_xml(sid)
+            self._send_bytes(
+                200,
+                payload,
+                content_type='text/xml; charset="utf-8"',
+                cache_status="BYPASS",
+                extra_headers=[("Access-Control-Allow-Origin", "*")],
+            )
             return
         self._send_bytes(404, b'{"error":"not found"}', content_type="application/json", cache_status="BYPASS")
 

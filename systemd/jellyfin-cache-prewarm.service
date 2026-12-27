@@ -6,6 +6,7 @@ Wants=nginx.service jellyfin.service
 [Service]
 Type=oneshot
 Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/etc/jellyfin-proxy/env
 ExecStart=/usr/bin/python3 /usr/local/bin/jellyfin-cache-prewarm.py
 User=root
 StandardOutput=journal

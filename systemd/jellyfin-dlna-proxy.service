@@ -6,6 +6,7 @@ Wants=nginx.service jellyfin.service
 [Service]
 Type=simple
 Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/etc/jellyfin-proxy/env
 ExecStart=/usr/bin/python3 /usr/local/bin/jellyfin-dlna-proxy.py
 Restart=always
 RestartSec=3
