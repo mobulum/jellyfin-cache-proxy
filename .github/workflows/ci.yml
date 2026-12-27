@@ -20,7 +20,10 @@ jobs:
       - run: python3 -m py_compile jellyfin-dlna-proxy.py jellyfin-cache-prewarm.py jellyfin-proxy-ssdp.py tests/test_proxy.py
       - run: python3 -m unittest discover -s tests -v
       - run: sh -n docker/entrypoint.sh
-      - run: docker compose --env-file .env.example config -q
+      - run: |
+          cp .env.example .env
+          docker compose config -q
+          rm -f .env
 
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
